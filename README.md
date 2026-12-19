@@ -1,6 +1,9 @@
 # Video Shrinker for Obsidian
 
 shrinker.video is the free website that runs totally on your own device with no uploads to rapidly compress and convert almost any kind of video. This Video Shrinker Obsidian plugin lets you automatically shrink the videos in your vault and convert them to AV1, H.265 or VP9, including animated JPEG XL, to make the smallest possible files.
+![A note with a video](images/note-with-video.png)
+![The shrink options](images/shrink-dialog.png)
+![The finished video](images/done.png)
 
 Every feature of [shrinker.video](https://shrinker.video) is free in Obsidian, with no ads and no install, including fast trimming and metadata editing without re-encoding.
 
