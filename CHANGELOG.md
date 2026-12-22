@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.2
+
+- Fixes videos that came out cut short.
+
 ## 1.3.1
 
 - Feedback says where to go for a reply.

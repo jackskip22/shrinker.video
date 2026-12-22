@@ -1,7 +1,7 @@
 {
   "id": "video-shrinker",
   "name": "Video Shrinker",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "minAppVersion": "1.13.0",
   "description": "Compress and convert videos to AV1, H.265 or VP9 for the smallest files, offline on your device. Trim without re-encoding and edit details. Free, with no ads.",
   "author": "shrinker.video",

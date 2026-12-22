@@ -1,7 +1,7 @@
 import { App, Editor, FuzzySuggestModal, MarkdownFileInfo, MarkdownView, Menu, Modal, Notice, Plugin, PluginSettingTab, type SettingDefinitionItem, TAbstractFile, TFile, TFolder, Vault, normalizePath, parseLinktext, } from 'obsidian';
-import { AutoShrinker, SaveContext, createAutoShrinker, mountShrinker } from './bridge';
+import { AutoShrinker, AutoShrinkPreset, AutoShrinkResult, SaveContext, createAutoShrinker, mountShrinker } from './bridge';
 import { countMatchingLinks, findLinksInLine, nonNoteMentionsPath, resolveVaultLinkPath, rewriteNoteLinks, videoLinkAtOffset } from './links';
-import { AUTO_FORMATS, AUTO_INPUT_FORMATS, AUTO_QUALITIES, AUTO_RESOLUTIONS, AutoQuality, DEFAULT_SETTINGS, FEEDBACK_WORDS, ShrinkJournalEntry, ShrinkerSettings, VIDEO_TYPES, feedbackUrl, formatBytes, freePath, importedVideoStem, isAutoFormatEnabled, isShrinkerOutputName, isVideo, normalizeSettings, pasteVideoExtension, planVideoBatch, sameBytes, savedLine, sha256Hex, } from './names';
+import { AUTO_FORMATS, AUTO_INPUT_FORMATS, AUTO_QUALITIES, AUTO_RESOLUTIONS, AutoQuality, DEFAULT_SETTINGS, FEEDBACK_WORDS, ShrinkJournalEntry, ShrinkerSettings, VIDEO_TYPES, feedbackUrl, formatBytes, freePath, importedVideoStem, isAutoFormatEnabled, isCutShort, isShrinkerOutputName, isVideo, mayReplaceVideo, normalizeSettings, pasteVideoExtension, planVideoBatch, sameBytes, savedLine, sha256Hex, } from './names';
 declare const __VIDEO_HTML__: string;
 const VIDEO_HTML = __VIDEO_HTML__;
 function copyArrayBuffer(raw: ArrayBufferLike): ArrayBuffer {
@@ -226,7 +226,14 @@ export default class VideoShrinkerPlugin extends Plugin {
         }
         return false;
     }
-    private async sourceUnchanged(source: TFile, snap: SourceSnapshot): Promise<boolean> {
+    private async runWhole(runner: AutoShrinker, input: File, preset: AutoShrinkPreset, onProgress: (pct: number) => void): Promise<AutoShrinkResult> {
+        const out = await runner.run(input, preset, onProgress);
+        if (!out.keptOriginal && isCutShort(new Uint8Array(await toHostBuffer(out.file)), new Uint8Array(await input.arrayBuffer()))) {
+            throw new Error('This video could not be converted completely. Your original is unchanged.');
+        }
+        return out;
+    }
+    private async sourceMayGo(source: TFile, snap: SourceSnapshot, made: TFile): Promise<boolean> {
         const live = this.app.vault.getFileByPath(source.path);
         if (!live)
             return false;
@@ -234,7 +241,8 @@ export default class VideoShrinkerPlugin extends Plugin {
             return false;
         try {
             const bytes = new Uint8Array(await this.app.vault.readBinary(live));
-            return bytes.byteLength === snap.size && await sha256Hex(bytes) === snap.sha;
+            return bytes.byteLength === snap.size && await sha256Hex(bytes) === snap.sha
+                && mayReplaceVideo(new Uint8Array(await this.app.vault.readBinary(made)), bytes);
         }
         catch {
             return false;
@@ -253,7 +261,7 @@ export default class VideoShrinkerPlugin extends Plugin {
         const usedElsewhere = await this.hasOtherVaultReferences(source);
         if (usedElsewhere)
             return { notes: relinked.touched, removed: false };
-        if (!(await this.sourceUnchanged(source, snap)))
+        if (!(await this.sourceMayGo(source, snap, created)))
             return { notes: relinked.touched, removed: false };
         try {
             await this.app.fileManager.trashFile(source);
@@ -386,7 +394,7 @@ export default class VideoShrinkerPlugin extends Plugin {
                     const prefix = items.length > 1 ? `Shrinking (${i + 1}/${items.length}) ${inputName}` : `Shrinking ${inputName}`;
                     this.setStatusText(prefix);
                     working.setMessage(prefix);
-                    const out = await runner.run(new File([rawBuf], inputName, { type: VIDEO_TYPES[ext] ?? 'video/mp4' }), preset, pct => {
+                    const out = await this.runWhole(runner, new File([rawBuf], inputName, { type: VIDEO_TYPES[ext] ?? 'video/mp4' }), preset, pct => {
                         const progressLine = `${prefix} · ${pct}%`;
                         this.setStatusText(progressLine);
                         working.setMessage(progressLine);
@@ -928,7 +936,7 @@ export default class VideoShrinkerPlugin extends Plugin {
                         }
                         const srcSnap: SourceSnapshot = { ...beforeStat, sha: srcSha };
                         const input = new File([data], current.name, { type: VIDEO_TYPES[current.extension.toLowerCase()] });
-                        const out = await runner.run(input, preset, pct => {
+                        const out = await this.runWhole(runner, input, preset, pct => {
                             const progressLine = `${prefix} · ${pct}%`;
                             this.setStatusText(progressLine);
                             notice?.setMessage(progressLine);

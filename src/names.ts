@@ -112,6 +112,125 @@ export function savedLine(beforeBytes: number, afterBytes: number): string {
     const pct = Math.max(1, Math.round((diff / beforeBytes) * 100));
     return `saved ${formatBytes(diff)} (${pct}% smaller)`;
 }
+export interface VideoLength {
+    seconds: number;
+    whole: boolean;
+}
+function wholeNumber(b: Uint8Array, at: number, length: number): number {
+    let n = 0;
+    for (let i = 0; i < length; i++)
+        n = n * 256 + b[at + i];
+    return n;
+}
+function matroskaLength(b: Uint8Array, view: DataView): VideoLength {
+    const lengthAt = (at: number): {
+        length: number;
+        next: number;
+    } => {
+        const bytes = Math.clz32(b[at]) - 23;
+        if (bytes > 8 || at + bytes > b.length)
+            return { length: NaN, next: at };
+        let length = b[at] & (0xff >> bytes), unknown = length === 0xff >> bytes;
+        for (let i = 1; i < bytes; i++) {
+            length = length * 256 + b[at + i];
+            unknown &&= b[at + i] === 0xff;
+        }
+        return { length: unknown ? NaN : length, next: at + bytes };
+    };
+    const head = lengthAt(4), segment = head.next + head.length;
+    if (!(segment + 12 <= b.length) || view.getUint32(segment) !== 0x18538067)
+        return { seconds: 0, whole: false };
+    const { length: stated, next } = lengthAt(segment + 4), end = Number.isNaN(stated) ? b.length : next + stated;
+    let scale = 1e6, told = 0, cluster = 0, clusters = 0, last = 0, block = 0, at = next;
+    while (at < Math.min(end, b.length)) {
+        const idBytes = Math.clz32(b[at]) - 23, id = idBytes > 4 ? 0 : wholeNumber(b, at, idBytes);
+        const { length, next: body } = lengthAt(at + idBytes), open = [0x1f43b675, 0x1549a966, 0xa0].includes(id);
+        if (!id || body === at + idBytes || (Number.isNaN(length) ? id !== 0x1f43b675 : body + length > (open ? end : Math.min(end, b.length))))
+            break;
+        if (id === 0x1f43b675)
+            clusters++;
+        else if (id === 0x2ad7b1)
+            scale = wholeNumber(b, body, length);
+        else if (id === 0x4489)
+            told = length === 4 ? view.getFloat32(body) : view.getFloat64(body);
+        else if (id === 0xe7)
+            cluster = wholeNumber(b, body, length);
+        else if (id === 0xa3 || id === 0xa1)
+            last = Math.max(last, block = cluster + view.getInt16(lengthAt(body).next));
+        else if (id === 0x9b)
+            last = Math.max(last, block + wholeNumber(b, body, length));
+        at = open ? body : body + length;
+    }
+    const whole = at === end && end <= b.length && clusters > 0;
+    return { seconds: (whole ? Math.max(told, last) : last) * scale / 1e9, whole };
+}
+function mp4Length(b: Uint8Array, view: DataView): VideoLength {
+    const seen = new Set<string>(), scales = new Map<number, number>(), steps = new Map<number, number>();
+    let seconds = 0, track = 0, step = 0, time = 0;
+    const versioned = (at: number, short: number, long: number): number => b[at] === 1 ? at + long : at + short;
+    const walk = (from: number, end: number): boolean => {
+        let at = from;
+        while (at + 8 <= end) {
+            const type = String.fromCharCode(...b.subarray(at + 4, at + 8)), large = view.getUint32(at) === 1;
+            const size = large && at + 16 <= end ? wholeNumber(b, at + 8, 8) : view.getUint32(at), body = at + (large ? 16 : 8);
+            if (size < 8 || at + size > end)
+                return false;
+            seen.add(type);
+            if (['moov', 'trak', 'mdia', 'mvex', 'moof', 'traf'].includes(type)) {
+                if (!walk(body, at + size))
+                    return false;
+            }
+            else if (type === 'mvhd') {
+                const scale = versioned(body, 12, 20), long = b[body] === 1 ? 8 : 4, length = wholeNumber(b, scale + 4, long);
+                if (length < 2 ** (long * 8) - 2048)
+                    seconds = length / view.getUint32(scale);
+            }
+            else if (type === 'tkhd')
+                track = view.getUint32(versioned(body, 12, 20));
+            else if (type === 'mdhd')
+                scales.set(track, view.getUint32(versioned(body, 12, 20)));
+            else if (type === 'trex')
+                steps.set(view.getUint32(body + 4), view.getUint32(body + 12));
+            else if (type === 'tfhd') {
+                const flags = b[body + 3];
+                track = view.getUint32(body + 4);
+                step = flags & 8 ? view.getUint32(body + 8 + (flags & 1) * 8 + (flags & 2) * 2) : steps.get(track) ?? 0;
+            }
+            else if (type === 'tfdt')
+                time = wholeNumber(b, body + 4, b[body] === 1 ? 8 : 4);
+            else if (type === 'trun') {
+                const flags = view.getUint32(body), count = view.getUint32(body + 4), each = [1, 2, 4, 8].filter(f => flags & f << 8).length * 4;
+                let entry = body + 8 + (flags & 1) * 4 + (flags & 4);
+                if (entry + count * each > at + size)
+                    return false;
+                for (let i = 0; i < count; i++, entry += each)
+                    time += flags & 0x100 ? view.getUint32(entry) : step;
+                seconds = Math.max(seconds, time / (scales.get(track) ?? NaN));
+            }
+            at += size;
+        }
+        return at === end;
+    };
+    const whole = walk(0, b.length) && seen.has('moov') && seen.has('mdat') && seconds > 0;
+    return { seconds, whole };
+}
+export function videoLength(b: Uint8Array): VideoLength {
+    const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    try {
+        return b.length > 12 && view.getUint32(0) === 0x1a45dfa3 ? matroskaLength(b, view) : mp4Length(b, view);
+    }
+    catch {
+        return { seconds: 0, whole: false };
+    }
+}
+export function isCutShort(made: Uint8Array, source: Uint8Array): boolean {
+    const before = videoLength(source).seconds, after = videoLength(made).seconds;
+    return after > 0 && after < before - 0.5 - before * 0.01;
+}
+export function mayReplaceVideo(made: Uint8Array, source: Uint8Array): boolean {
+    const before = videoLength(source), after = videoLength(made);
+    return before.whole && after.whole && after.seconds >= before.seconds - 0.1;
+}
 export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
     if (a.byteLength !== b.byteLength)
         return false;
