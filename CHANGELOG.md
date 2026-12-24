@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.3
+
+- New videos shrink by themselves again.
+
 ## 1.3.2
 
 - Fixes videos that came out cut short.

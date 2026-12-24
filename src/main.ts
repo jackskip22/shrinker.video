@@ -32,6 +32,14 @@ interface SourceSnapshot {
     ctime: number;
     sha: string;
 }
+interface SyncFiles {
+    newServerFiles?: {
+        path: string;
+    }[];
+    serverFiles?: Record<string, {
+        deleted?: boolean;
+    }>;
+}
 export default class VideoShrinkerPlugin extends Plugin {
     settings: ShrinkerSettings = { ...DEFAULT_SETTINGS, formats: { ...DEFAULT_SETTINGS.formats }, lastRun: [] };
     private createdUntil = new Map<string, number>();
@@ -83,7 +91,7 @@ export default class VideoShrinkerPlugin extends Plugin {
                 menu.addItem(item => item.setTitle('Shrink video').setIcon('film').onClick(() => this.shrink(linked)));
             }
         }));
-        const hostDoc = activeDocument;
+        const hostDoc = this.app.workspace.containerEl.doc;
         if (hostDoc && typeof hostDoc.addEventListener === 'function') {
             this.registerDomEvent(hostDoc, 'contextmenu', (evt: MouseEvent) => {
                 const target = evt.target;
@@ -209,6 +217,12 @@ export default class VideoShrinkerPlugin extends Plugin {
         }
         new BatchSummaryModal(this.app, this, targets, alreadyShrunk, scopeLabel).open();
     }
+    private async toTrash(file: TFile): Promise<void> {
+        const files = this.app.fileManager as App['fileManager'] & {
+            getTrashOption?: () => unknown;
+        };
+        await this.app.vault.trash(file, files.getTrashOption?.() !== 'local');
+    }
     private async verifyCreatedOutput(created: TFile, expected: Uint8Array): Promise<boolean> {
         try {
             const back = new Uint8Array(await this.app.vault.readBinary(created));
@@ -219,7 +233,7 @@ export default class VideoShrinkerPlugin extends Plugin {
             return false;
         }
         try {
-            await this.app.fileManager.trashFile(created);
+            await this.toTrash(created);
         }
         catch {
             void 0;
@@ -264,7 +278,7 @@ export default class VideoShrinkerPlugin extends Plugin {
         if (!(await this.sourceMayGo(source, snap, created)))
             return { notes: relinked.touched, removed: false };
         try {
-            await this.app.fileManager.trashFile(source);
+            await this.toTrash(source);
             return { notes: relinked.touched, removed: true };
         }
         catch {
@@ -319,7 +333,7 @@ export default class VideoShrinkerPlugin extends Plugin {
                 continue;
             }
             try {
-                await this.app.fileManager.trashFile(destFile);
+                await this.toTrash(destFile);
                 undone++;
             }
             catch {
@@ -373,7 +387,7 @@ export default class VideoShrinkerPlugin extends Plugin {
         const links: string[] = [];
         const notes: string[] = [];
         const working = new Notice(items.length > 1 ? `Shrinking ${items.length} videos…` : 'Shrinking video…');
-        const runner = createAutoShrinker(typeof activeDocument !== 'undefined' ? activeDocument : document, VIDEO_HTML);
+        const runner = createAutoShrinker(this.app.workspace.containerEl.doc, VIDEO_HTML);
         this.activeRunner = runner;
         const preset = {
             resolution: this.settings.resolution,
@@ -489,24 +503,29 @@ export default class VideoShrinkerPlugin extends Plugin {
         }
         return true;
     }
-    private isObsidianSyncBusy(): boolean {
+    private cameFromSync(path: string): boolean {
         const internal = (this.app as unknown as {
             internalPlugins?: {
                 getPluginById?: (id: string) => {
-                    instance?: Record<string, unknown>;
+                    instance?: SyncFiles;
                 } | undefined;
                 plugins?: Record<string, {
-                    instance?: Record<string, unknown>;
+                    instance?: SyncFiles;
                 }>;
             };
         }).internalPlugins;
-        const inst = internal?.getPluginById?.('sync')?.instance ?? internal?.plugins?.sync?.instance;
-        if (!inst)
-            return false;
-        if (inst.syncing === true || inst.pulling === true)
-            return true;
-        const rawStatus = typeof inst.getStatus === 'function' ? (inst.getStatus as () => unknown)() : inst.syncStatus;
-        return typeof rawStatus === 'string' && /^(?:syncing|downloading|pulling)/i.test(rawStatus.trim());
+        const sync = internal?.getPluginById?.('sync')?.instance ?? internal?.plugins?.sync?.instance;
+        const known = sync?.serverFiles && Object.hasOwn(sync.serverFiles, path) ? sync.serverFiles[path] : undefined;
+        return !!sync?.newServerFiles?.some(file => file.path === path) || !!known && !known.deleted;
+    }
+    private async settled(file: TFile): Promise<void> {
+        for (let seen = ''; !this.unloaded && !this.cancelBatch;) {
+            const now = `${file.stat.size} ${file.stat.mtime}`;
+            if (now === seen)
+                return;
+            seen = now;
+            await sleep(1000);
+        }
     }
     private isHiddenOrTempSyncPath(path: string): boolean {
         const segments = normalizePath(path).split('/');
@@ -741,7 +760,21 @@ export default class VideoShrinkerPlugin extends Plugin {
         }
         return notes;
     }
+    private async saveOpen(): Promise<boolean> {
+        const views: {
+            file?: TFile | null;
+            save?: () => Promise<void>;
+        }[] = [];
+        this.app.workspace.iterateAllLeaves(leaf => { views.push(leaf.view as object); });
+        let saved = true;
+        for (const view of views) {
+            if (view?.file && typeof view.save === 'function')
+                await view.save().catch(() => { saved = false; });
+        }
+        return saved;
+    }
     private async discoverReferencingNotes(source: TFile): Promise<TFile[]> {
+        await this.saveOpen();
         const notes = this.referencingNotes(source);
         const seen = new Set<string>(notes.map(n => n.path));
         const mdFiles = typeof this.app.vault.getMarkdownFiles === 'function'
@@ -765,6 +798,8 @@ export default class VideoShrinkerPlugin extends Plugin {
         return notes;
     }
     private async hasOtherVaultReferences(source: TFile): Promise<boolean> {
+        if (!(await this.saveOpen()))
+            return true;
         const resolved = this.app.metadataCache.resolvedLinks ?? {};
         for (const [refPath, targets] of Object.entries(resolved)) {
             if (!refPath.endsWith('.md') && targets && targets[source.path] > 0)
@@ -850,7 +885,7 @@ export default class VideoShrinkerPlugin extends Plugin {
             return;
         if (isShrinkerOutputName(file.name))
             return;
-        if (this.isObsidianSyncBusy())
+        if (this.cameFromSync(normPath))
             return;
         if (file.stat && file.stat.ctime > 0 && file.stat.mtime > 0 && this.layoutReadyAt > 0
             && file.stat.ctime < this.layoutReadyAt - 5000 && file.stat.mtime < this.layoutReadyAt - 5000) {
@@ -887,16 +922,8 @@ export default class VideoShrinkerPlugin extends Plugin {
         const runTask = async () => {
             this.cancelBatch = false;
             const isBatch = batchLabel !== null || files.length > 1;
-            if (batchLabel === null) {
-                await Promise.resolve();
-                if (this.isObsidianSyncBusy()) {
-                    for (const f of files)
-                        this.queuedPaths.delete(f.path);
-                    return;
-                }
-            }
             const notice = isBatch ? new Notice(`Shrinking videos (0/${files.length})`) : null;
-            const runner = createAutoShrinker(typeof activeDocument !== 'undefined' ? activeDocument : document, VIDEO_HTML);
+            const runner = createAutoShrinker(this.app.workspace.containerEl.doc, VIDEO_HTML);
             this.activeRunner = runner;
             const summary: BatchSummary = { shrunk: 0, kept: 0, failed: 0, savedBytes: 0, beforeBytes: 0, afterBytes: 0 };
             const journal: ShrinkJournalEntry[] = [];
@@ -914,6 +941,10 @@ export default class VideoShrinkerPlugin extends Plugin {
                     this.queuedPaths.delete(files[i].path);
                     if (!current)
                         continue;
+                    if (batchLabel === null)
+                        await this.settled(current);
+                    if (this.cancelBatch || this.unloaded)
+                        break;
                     if (batchLabel === null && (this.wasPluginCreated(current.path) || this.hasShrunkCompanion(current)))
                         continue;
                     const prefix = `Shrinking (${i + 1}/${files.length}) ${current.name}`;

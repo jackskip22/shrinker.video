@@ -36,6 +36,7 @@ const PREF_KEYS = [
     'videoShrinker.videoCodec',
     'videoShrinker.quality',
     'videoShrinker.resolution',
+    'videoShrinker.frameRate',
 ] as const;
 async function verifyMediaHeader(blob: Blob): Promise<void> {
     if (blob.size < 8)
@@ -386,6 +387,11 @@ export function createAutoShrinker(ownerDoc: Document, html: string): AutoShrink
                 origBtn.click();
             await new Promise<void>(r => win.setTimeout(r, 40));
             doc.querySelector<HTMLButtonElement>(`#quality-segment [data-quality="${preset.quality}"]`)?.click();
+            const rateSel = doc.getElementById('frame-rate-select') as HTMLSelectElement | null;
+            if (rateSel) {
+                rateSel.value = '0';
+                rateSel.dispatchEvent(new win.Event('change', { bubbles: true }));
+            }
             const fmt = AUTO_FORMATS[preset.format] ?? AUTO_FORMATS['mp4-avc'];
             if (fmt.mode === 'jxl') {
                 doc.querySelector<HTMLButtonElement>('#mode-jxl')?.click();
