@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.4
+
+- Videos dropped into a note no longer keep their location when they can't get smaller.
+
 ## 1.3.3
 
 - New videos shrink by themselves again.

@@ -240,7 +240,7 @@ export default class VideoShrinkerPlugin extends Plugin {
         }
         return false;
     }
-    private async runWhole(runner: AutoShrinker, input: File, preset: AutoShrinkPreset, onProgress: (pct: number) => void): Promise<AutoShrinkResult> {
+    private async runWhole(runner: AutoShrinker, input: File, preset: AutoShrinkPreset | null, onProgress: (pct: number) => void): Promise<AutoShrinkResult> {
         const out = await runner.run(input, preset, onProgress);
         if (!out.keptOriginal && isCutShort(new Uint8Array(await toHostBuffer(out.file)), new Uint8Array(await input.arrayBuffer()))) {
             throw new Error('This video could not be converted completely. Your original is unchanged.');
@@ -408,16 +408,19 @@ export default class VideoShrinkerPlugin extends Plugin {
                     const prefix = items.length > 1 ? `Shrinking (${i + 1}/${items.length}) ${inputName}` : `Shrinking ${inputName}`;
                     this.setStatusText(prefix);
                     working.setMessage(prefix);
-                    const out = await this.runWhole(runner, new File([rawBuf], inputName, { type: VIDEO_TYPES[ext] ?? 'video/mp4' }), preset, pct => {
+                    const input = new File([rawBuf], inputName, { type: VIDEO_TYPES[ext] ?? 'video/mp4' });
+                    const onProgress = (pct: number): void => {
                         const progressLine = `${prefix} · ${pct}%`;
                         this.setStatusText(progressLine);
                         working.setMessage(progressLine);
-                    });
-                    const smaller = !out.keptOriginal && out.file.size < rawBuf.byteLength;
-                    const outBuf = smaller ? await toHostBuffer(out.file) : rawBuf;
+                    };
+                    let out = await this.runWhole(runner, input, preset, onProgress);
+                    const own = out.keptOriginal || !out.tells && out.file.size >= rawBuf.byteLength;
+                    if (!own && out.file.size >= rawBuf.byteLength)
+                        out = await this.runWhole(runner, input, null, onProgress);
+                    const outBuf = own ? rawBuf : await toHostBuffer(out.file);
                     const outBytes = new Uint8Array(outBuf);
-                    const targetName = smaller ? out.name : inputName;
-                    const outPath = await this.availableAttachmentPath(targetName, sourcePath);
+                    const outPath = await this.availableAttachmentPath(own ? inputName : out.name, sourcePath);
                     this.markPluginCreated(outPath);
                     let created: TFile;
                     try {
@@ -437,13 +440,8 @@ export default class VideoShrinkerPlugin extends Plugin {
                     if (!link.startsWith('!'))
                         link = '!' + link;
                     links.push(link);
-                    if (smaller) {
-                        const saved = savedLine(rawBuf.byteLength, outBuf.byteLength);
-                        notes.push(saved ? `Saved ${created.path} · ${saved}` : `Saved ${created.path}`);
-                    }
-                    else {
-                        notes.push(`Saved ${created.path} (already compact)`);
-                    }
+                    const saved = savedLine(rawBuf.byteLength, outBuf.byteLength);
+                    notes.push(`Saved ${created.path}${saved ? ` · ${saved}` : ' (already compact)'}`);
                 }
                 catch (e) {
                     if (e instanceof Error && e.name === 'AbortError')

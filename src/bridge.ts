@@ -22,14 +22,18 @@ export interface AutoShrinkResult {
     file: Blob;
     name: string;
     keptOriginal: boolean;
+    tells: boolean;
 }
 export interface AutoShrinker {
-    run(file: File, preset: AutoShrinkPreset, onProgress?: (pct: number) => void): Promise<AutoShrinkResult>;
+    run(file: File, preset: AutoShrinkPreset | null, onProgress?: (pct: number) => void): Promise<AutoShrinkResult>;
     cancel(): void;
     close(): void;
 }
 type FrameWindow = typeof window & {
     showSaveFilePicker?: unknown;
+    MediaPlace: {
+        mayTellPlace(file: File, tags: null): Promise<boolean>;
+    };
 };
 const PREF_KEYS = [
     'videoShrinker.container',
@@ -359,7 +363,7 @@ export function createAutoShrinker(ownerDoc: Document, html: string): AutoShrink
             (doc.getElementById('reset-button'))?.click();
         await waitForCondition(win, doc, () => doc.body.dataset.phase === 'empty', 10000, onAbort);
     }
-    async function run(file: File, preset: AutoShrinkPreset, onProgress?: (pct: number) => void): Promise<AutoShrinkResult> {
+    async function run(file: File, preset: AutoShrinkPreset | null, onProgress?: (pct: number) => void): Promise<AutoShrinkResult> {
         if (closed)
             throw Object.assign(new Error('Shrinking canceled.'), { name: 'AbortError' });
         const doc = await ready;
@@ -377,40 +381,42 @@ export function createAutoShrinker(ownerDoc: Document, html: string): AutoShrink
                 throw new Error(msg);
             }
             const compressBtn = doc.getElementById('compress-toggle') as HTMLButtonElement | null;
-            if (compressBtn?.getAttribute('aria-checked') === 'false')
-                compressBtn.click();
-            const resBtn = doc.querySelector<HTMLButtonElement>(`#resolution-bar [data-resolution="${preset.resolution}"]`);
-            const origBtn = doc.querySelector<HTMLButtonElement>('#resolution-bar [data-resolution="0"]');
-            if (resBtn && !resBtn.disabled)
-                resBtn.click();
-            else if (origBtn && !origBtn.disabled)
-                origBtn.click();
-            await new Promise<void>(r => win.setTimeout(r, 40));
-            doc.querySelector<HTMLButtonElement>(`#quality-segment [data-quality="${preset.quality}"]`)?.click();
-            const rateSel = doc.getElementById('frame-rate-select') as HTMLSelectElement | null;
-            if (rateSel) {
-                rateSel.value = '0';
-                rateSel.dispatchEvent(new win.Event('change', { bubbles: true }));
-            }
-            const fmt = AUTO_FORMATS[preset.format] ?? AUTO_FORMATS['mp4-avc'];
-            if (fmt.mode === 'jxl') {
-                doc.querySelector<HTMLButtonElement>('#mode-jxl')?.click();
-            }
-            else {
-                doc.querySelector<HTMLButtonElement>('#mode-video')?.click();
-                const containerSel = doc.getElementById('container-select') as HTMLSelectElement | null;
-                if (containerSel) {
-                    containerSel.value = fmt.container;
-                    containerSel.dispatchEvent(new win.Event('change', { bubbles: true }));
+            if (compressBtn?.getAttribute('aria-checked') !== String(preset !== null))
+                compressBtn?.click();
+            if (preset) {
+                const resBtn = doc.querySelector<HTMLButtonElement>(`#resolution-bar [data-resolution="${preset.resolution}"]`);
+                const origBtn = doc.querySelector<HTMLButtonElement>('#resolution-bar [data-resolution="0"]');
+                if (resBtn && !resBtn.disabled)
+                    resBtn.click();
+                else if (origBtn && !origBtn.disabled)
+                    origBtn.click();
+                await new Promise<void>(r => win.setTimeout(r, 40));
+                doc.querySelector<HTMLButtonElement>(`#quality-segment [data-quality="${preset.quality}"]`)?.click();
+                const rateSel = doc.getElementById('frame-rate-select') as HTMLSelectElement | null;
+                if (rateSel) {
+                    rateSel.value = '0';
+                    rateSel.dispatchEvent(new win.Event('change', { bubbles: true }));
                 }
-                const codecSel = doc.getElementById('codec-select') as HTMLSelectElement | null;
-                if (codecSel) {
-                    const supported = Array.from(codecSel.options).some(o => o.value === fmt.codec);
-                    if (!supported) {
-                        throw new Error(`${fmt.label} encoding is unavailable on your device. Choose another format in settings.`);
+                const fmt = AUTO_FORMATS[preset.format] ?? AUTO_FORMATS['mp4-avc'];
+                if (fmt.mode === 'jxl') {
+                    doc.querySelector<HTMLButtonElement>('#mode-jxl')?.click();
+                }
+                else {
+                    doc.querySelector<HTMLButtonElement>('#mode-video')?.click();
+                    const containerSel = doc.getElementById('container-select') as HTMLSelectElement | null;
+                    if (containerSel) {
+                        containerSel.value = fmt.container;
+                        containerSel.dispatchEvent(new win.Event('change', { bubbles: true }));
                     }
-                    codecSel.value = fmt.codec;
-                    codecSel.dispatchEvent(new win.Event('change', { bubbles: true }));
+                    const codecSel = doc.getElementById('codec-select') as HTMLSelectElement | null;
+                    if (codecSel) {
+                        const supported = Array.from(codecSel.options).some(o => o.value === fmt.codec);
+                        if (!supported) {
+                            throw new Error(`${fmt.label} encoding is unavailable on your device. Choose another format in settings.`);
+                        }
+                        codecSel.value = fmt.codec;
+                        codecSel.dispatchEvent(new win.Event('change', { bubbles: true }));
+                    }
                 }
             }
             const convertBtn = doc.getElementById('convert-button') as HTMLButtonElement | null;
@@ -485,8 +491,9 @@ export function createAutoShrinker(ownerDoc: Document, html: string): AutoShrink
             const keptOriginal = out.name === file.name && out.blob.size === file.size;
             if (!keptOriginal)
                 await verifyMediaHeader(out.blob);
+            const tells = !keptOriginal && await win.MediaPlace.mayTellPlace(file, null);
             await resetToEmpty(doc, win).catch(() => { });
-            return { file: out.blob, name: out.name, keptOriginal };
+            return { file: out.blob, name: out.name, keptOriginal, tells };
         }
         finally {
             progressObserver?.disconnect();
