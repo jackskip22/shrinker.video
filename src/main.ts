@@ -223,6 +223,31 @@ export default class VideoShrinkerPlugin extends Plugin {
         };
         await this.app.vault.trash(file, files.getTrashOption?.() !== 'local');
     }
+    private async outOfTrash(entry: ShrinkJournalEntry): Promise<TFile | null> {
+        const { adapter } = this.app.vault, ending = entry.src.slice(entry.src.lastIndexOf('.'));
+        const listed = await adapter.list('.trash').catch(() => null);
+        for (const path of listed?.files ?? []) {
+            if (!path.endsWith(ending))
+                continue;
+            const stat = await adapter.stat(path).catch(() => null);
+            if (stat?.size !== entry.srcSize)
+                continue;
+            const bytes = await adapter.readBinary(path).catch(() => null);
+            if (!bytes || await sha256Hex(new Uint8Array(bytes)) !== entry.srcSha)
+                continue;
+            this.markPluginCreated(entry.src);
+            const back = await this.app.vault.createBinary(entry.src, bytes, { ctime: stat.ctime, mtime: stat.mtime }).catch(() => null);
+            if (!back) {
+                this.unmarkPluginCreated(entry.src);
+                return null;
+            }
+            if (!(await this.verifyCreatedOutput(back, new Uint8Array(bytes))))
+                return null;
+            await adapter.remove(path).catch(() => undefined);
+            return back;
+        }
+        return null;
+    }
     private async verifyCreatedOutput(created: TFile, expected: Uint8Array): Promise<boolean> {
         try {
             const back = new Uint8Array(await this.app.vault.readBinary(created));
@@ -306,7 +331,7 @@ export default class VideoShrinkerPlugin extends Plugin {
                 left.push('The shrunk video is used in a canvas or base.');
                 continue;
             }
-            const srcFile = this.app.vault.getFileByPath(entry.src);
+            const srcFile = this.app.vault.getFileByPath(entry.src) ?? await this.outOfTrash(entry);
             if (!srcFile) {
                 left.push('The original video is in the trash.');
                 continue;
@@ -590,12 +615,15 @@ export default class VideoShrinkerPlugin extends Plugin {
             throw new Error('The saved video did not read back the same.');
         }
         const baseSize = typeof context?.openedSize === 'number' && context.openedSize > 0 ? context.openedSize : source.stat.size;
-        const saved = savedLine(baseSize, outBytes.byteLength);
-        new Notice(saved ? `Saved ${path} · ${saved}` : `Saved ${path}`);
+        const tell = (originalGone: boolean) => {
+            const saved = savedLine(baseSize, outBytes.byteLength, originalGone);
+            new Notice(saved ? `Saved ${path} · ${saved}` : `Saved ${path}`);
+        };
         if (isInitial && created.path !== source.path) {
             const destSha = await sha256Hex(outBytes);
-            if (this.settings.replaceOriginal && srcSnap && outBytes.byteLength < baseSize) {
+            if (this.settings.replaceOriginal && context?.whole && srcSnap && outBytes.byteLength < baseSize) {
                 const replaced = await this.replaceOriginalVerified(source, created, srcSnap);
+                tell(replaced.removed);
                 this.settings.lastRun = [{
                         src: source.path,
                         dest: created.path,
@@ -609,6 +637,7 @@ export default class VideoShrinkerPlugin extends Plugin {
                 await this.saveSettings();
             }
             else {
+                tell(false);
                 if (srcSnap) {
                     this.settings.lastRun = [{
                             src: source.path,
@@ -628,6 +657,8 @@ export default class VideoShrinkerPlugin extends Plugin {
                 }
             }
         }
+        else
+            tell(false);
         return path;
     }
     videosInFolder(folder: TFolder): TFile[] {
@@ -921,16 +952,18 @@ export default class VideoShrinkerPlugin extends Plugin {
             this.cancelBatch = false;
             const isBatch = batchLabel !== null || files.length > 1;
             const notice = isBatch ? new Notice(`Shrinking videos (0/${files.length})`) : null;
-            const runner = createAutoShrinker(this.app.workspace.containerEl.doc, VIDEO_HTML);
+            const replaceOriginal = this.settings.replaceOriginal;
+            const runner = createAutoShrinker(this.app.workspace.containerEl.doc, VIDEO_HTML, replaceOriginal);
             this.activeRunner = runner;
             const summary: BatchSummary = { shrunk: 0, kept: 0, failed: 0, savedBytes: 0, beforeBytes: 0, afterBytes: 0 };
+            const leftOut = new Set<string>();
+            const leftOutLine = (what: string[]) => what.length ? `${what.length > 1 ? `${what.slice(0, -1).join(', ')} and ` : ''}${what.at(-1)} left out` : '';
             const journal: ShrinkJournalEntry[] = [];
             const preset = {
                 resolution: this.settings.resolution,
                 quality: this.settings.quality,
                 format: this.settings.format,
             };
-            const replaceOriginal = this.settings.replaceOriginal;
             try {
                 for (let i = 0; i < files.length; i++) {
                     if (this.cancelBatch)
@@ -964,7 +997,7 @@ export default class VideoShrinkerPlugin extends Plugin {
                             continue;
                         }
                         const srcSnap: SourceSnapshot = { ...beforeStat, sha: srcSha };
-                        const input = new File([data], current.name, { type: VIDEO_TYPES[current.extension.toLowerCase()] });
+                        const input = new File([data], current.name, { type: VIDEO_TYPES[current.extension.toLowerCase()], lastModified: current.stat.mtime });
                         const out = await this.runWhole(runner, input, preset, pct => {
                             const progressLine = `${prefix} · ${pct}%`;
                             this.setStatusText(progressLine);
@@ -993,18 +1026,20 @@ export default class VideoShrinkerPlugin extends Plugin {
                             throw new Error('The saved video did not read back the same.');
                         }
                         const destSha = await sha256Hex(outBytes);
-                        const diff = data.byteLength - outBytes.byteLength;
                         summary.shrunk++;
-                        summary.savedBytes += diff;
+                        for (const what of out.leftOut ?? [])
+                            leftOut.add(what);
                         summary.beforeBytes += data.byteLength;
                         summary.afterBytes += outBytes.byteLength;
                         let touchedNotes: string[] = [];
                         let removedOriginal = false;
-                        if (replaceOriginal) {
+                        if (replaceOriginal && out.whole) {
                             const replaced = await this.replaceOriginalVerified(current, created, srcSnap);
                             touchedNotes = replaced.notes;
                             removedOriginal = replaced.removed;
                         }
+                        if (removedOriginal)
+                            summary.savedBytes += data.byteLength - outBytes.byteLength;
                         journal.push({
                             src: current.path,
                             dest: created.path,
@@ -1016,8 +1051,8 @@ export default class VideoShrinkerPlugin extends Plugin {
                             destSha,
                         });
                         if (!isBatch) {
-                            const saved = savedLine(data.byteLength, outBytes.byteLength);
-                            new Notice(saved ? `Saved ${outPath} · ${saved}` : `Saved ${outPath}`);
+                            const saved = savedLine(data.byteLength, outBytes.byteLength, removedOriginal);
+                            new Notice([`Saved ${outPath}`, saved, leftOutLine(out.leftOut ?? [])].filter(Boolean).join(' · '));
                         }
                     }
                     catch (e) {
@@ -1050,7 +1085,7 @@ export default class VideoShrinkerPlugin extends Plugin {
             if (isBatch) {
                 const parts: string[] = [];
                 if (summary.shrunk > 0) {
-                    parts.push(`Shrunk ${summary.shrunk} ${summary.shrunk === 1 ? 'video' : 'videos'}, ${formatBytes(summary.beforeBytes)} to ${formatBytes(summary.afterBytes)}, saved ${formatBytes(summary.savedBytes)}`);
+                    parts.push(`Shrunk ${summary.shrunk} ${summary.shrunk === 1 ? 'video' : 'videos'}, ${formatBytes(summary.beforeBytes)} to ${formatBytes(summary.afterBytes)}${summary.savedBytes ? `, saved ${formatBytes(summary.savedBytes)}` : ''}`);
                 }
                 else {
                     parts.push('No videos needed shrinking');
@@ -1059,6 +1094,8 @@ export default class VideoShrinkerPlugin extends Plugin {
                     parts.push(`${summary.kept} already compact`);
                 if (summary.failed > 0)
                     parts.push(`${summary.failed} failed`);
+                if (leftOut.size)
+                    parts.push(leftOutLine([...leftOut]));
                 new Notice(parts.join(' · '));
             }
         };
@@ -1072,6 +1109,7 @@ class ShrinkerModal extends Modal {
         this.modalEl.addClass('video-shrinker-modal', 'rapier-look');
         const shrinker = mountShrinker(this.contentEl, VIDEO_HTML, (file, name, context) => this.plugin.keep(this.source, file, name, context), {
             deferReveal: true,
+            keepPlace: this.plugin.settings.replaceOriginal,
             onRequestClose: () => {
                 if (this.containerEl?.nextElementSibling?.classList.contains('modal-container'))
                     return;
@@ -1082,7 +1120,7 @@ class ShrinkerModal extends Modal {
         void (async () => {
             try {
                 const data = await this.app.vault.readBinary(source);
-                await shrinker.open(new File([data], source.name, { type: VIDEO_TYPES[source.extension.toLowerCase()] }));
+                await shrinker.open(new File([data], source.name, { type: VIDEO_TYPES[source.extension.toLowerCase()], lastModified: source.stat.mtime }));
             }
             catch (e: unknown) {
                 shrinker.reveal?.();
@@ -1117,7 +1155,7 @@ class BatchSummaryModal extends Modal {
             sizes.createSpan({ cls: 'video-shrinker-summary-arrow', text: '→' });
             sizes.createSpan({ cls: 'video-shrinker-summary-after', text: `about ${formatBytes(plan.totalAfter)}` });
             const savedPct = plan.totalBefore > 0 && plan.totalAfter < plan.totalBefore
-                ? Math.max(1, Math.round((1 - plan.totalAfter / plan.totalBefore) * 100))
+                ? Math.floor((1 - plan.totalAfter / plan.totalBefore) * 100)
                 : 0;
             const countLabel = `${plan.rows.length} ${plan.rows.length === 1 ? 'video' : 'videos'}`;
             head.createDiv({

@@ -94,23 +94,25 @@ export function freePath(folder: string, name: string, taken: (path: string) => 
 export function formatBytes(bytes: number): string {
     if (!(bytes >= 0) || !Number.isFinite(bytes))
         return '0 B';
-    if (bytes < 1024)
+    if (bytes < 1000)
         return `${Math.round(bytes)} B`;
     const units = ['KB', 'MB', 'GB', 'TB'];
-    let value = bytes / 1024;
+    let value = bytes / 1000;
     let unit = units[0];
-    for (let i = 1; i < units.length && value >= 1024; i++) {
-        value /= 1024;
+    for (let i = 1; i < units.length && value >= 1000; i++) {
+        value /= 1000;
         unit = units[i];
     }
     return `${value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1) : value.toFixed(2)} ${unit}`;
 }
-export function savedLine(beforeBytes: number, afterBytes: number): string {
+export function savedLine(beforeBytes: number, afterBytes: number, originalGone = true): string {
     if (!(beforeBytes > 0) || !(afterBytes > 0) || afterBytes >= beforeBytes)
         return '';
     const diff = beforeBytes - afterBytes;
-    const pct = Math.max(1, Math.round((diff / beforeBytes) * 100));
-    return `saved ${formatBytes(diff)} (${pct}% smaller)`;
+    const pct = Math.floor((diff / beforeBytes) * 100);
+    if (!originalGone)
+        return pct ? `${pct}% smaller` : '';
+    return `saved ${formatBytes(diff)}${pct ? ` (${pct}% smaller)` : ''}`;
 }
 export interface VideoLength {
     seconds: number;

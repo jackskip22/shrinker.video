@@ -2,10 +2,12 @@ import { AUTO_FORMATS, AutoFormatId, AutoQuality, savedLine } from './names';
 export interface SaveContext {
     isInitialSource: boolean;
     openedSize: number;
+    whole: boolean;
 }
 export type Save = (file: Blob, name: string, context: SaveContext) => Promise<string>;
 export interface MountOptions {
     deferReveal?: boolean;
+    keepPlace?: boolean;
     onRequestClose?: () => void;
 }
 export interface Shrinker {
@@ -23,6 +25,8 @@ export interface AutoShrinkResult {
     name: string;
     keptOriginal: boolean;
     tells: boolean;
+    leftOut?: string[];
+    whole: boolean;
 }
 export interface AutoShrinker {
     run(file: File, preset: AutoShrinkPreset | null, onProgress?: (pct: number) => void): Promise<AutoShrinkResult>;
@@ -59,6 +63,8 @@ async function verifyMediaHeader(blob: Blob): Promise<void> {
         throw new Error('The converted file does not have a valid media header.');
     }
 }
+const nothingLost = (doc: Document | null | undefined): boolean => doc?.getElementById('output-meta')?.dataset.lost === '';
+const keepingPlace = (page: string, keep = false): string => keep ? page.replace(/<html\b/, '<html data-keep-location="true"') : page;
 function embedFreeHtml(html: string): string {
     const page = html.replace(/<html\b/, '<html data-pro="free"');
     if (page === html)
@@ -205,7 +211,7 @@ export function mountShrinker(parent: HTMLElement, html: string, save: Save, opt
                 status.textContent = 'Saving…';
         });
         const sizeAtSave = openedSize;
-        const initialAtSave = isInitialSource;
+        const initialAtSave = isInitialSource, whole = nothingLost(doc);
         void (async () => {
             await Promise.resolve();
             await Promise.resolve();
@@ -213,7 +219,7 @@ export function mountShrinker(parent: HTMLElement, html: string, save: Save, opt
                 status.textContent = 'Saving…';
             try {
                 const file = await (await win.fetch(link.href)).blob();
-                const where = await save(file, link.download, { isInitialSource: initialAtSave, openedSize: sizeAtSave });
+                const where = await save(file, link.download, { isInitialSource: initialAtSave, openedSize: sizeAtSave, whole });
                 const saved = savedLine(sizeAtSave, file.size);
                 if (status)
                     status.textContent = saved ? `Saved to ${where} · ${saved}` : `Saved to ${where}`;
@@ -248,7 +254,7 @@ export function mountShrinker(parent: HTMLElement, html: string, save: Save, opt
         }
     }
     const initialTheme = hostTheme(ownerDoc);
-    const freePage = embedFreeHtml(html);
+    const freePage = keepingPlace(embedFreeHtml(html), options?.keepPlace);
     const modalPage = freePage.replace('</style>', '@media(max-width:680px){.app{padding-top:max(48px,env(safe-area-inset-top))}}</style>');
     frame.srcdoc = initialTheme ? modalPage.replace(/<html\b/, `<html data-theme="${initialTheme}"`) : modalPage;
     parent.appendChild(frame);
@@ -280,7 +286,7 @@ function waitForCondition(win: FrameWindow, doc: Document, check: () => boolean,
         const offAbort = onAbort(() => finish(Object.assign(new Error('Shrinking canceled.'), { name: 'AbortError' })));
     });
 }
-export function createAutoShrinker(ownerDoc: Document, html: string): AutoShrinker {
+export function createAutoShrinker(ownerDoc: Document, html: string, keepPlace = false): AutoShrinker {
     const frame = createEl('iframe', { cls: 'video-shrinker-worker-frame', attr: { title: 'Video Shrinker worker', 'aria-hidden': 'true', tabindex: '-1' } });
     let closed = false;
     const abortListeners = new Set<() => void>();
@@ -324,7 +330,7 @@ export function createAutoShrinker(ownerDoc: Document, html: string): AutoShrink
                 doc.addEventListener('video-startup-ready', () => resolve(doc), { once: true });
         }, { once: true });
     });
-    frame.srcdoc = embedFreeHtml(html);
+    frame.srcdoc = keepingPlace(embedFreeHtml(html), keepPlace);
     ownerDoc.body.appendChild(frame);
     function savePrefsSnapshot(win: FrameWindow): Array<[
         string,
@@ -357,8 +363,11 @@ export function createAutoShrinker(ownerDoc: Document, html: string): AutoShrink
         const phase = doc.body.dataset.phase ?? '';
         if (phase === 'empty')
             return;
-        if (phase === 'done')
+        if (phase === 'done') {
             (doc.getElementById('done-reset'))?.click();
+            if (doc.getElementById('unsaved-overlay')?.classList.contains('open'))
+                doc.getElementById('unsaved-discard')?.click();
+        }
         else
             (doc.getElementById('reset-button'))?.click();
         await waitForCondition(win, doc, () => doc.body.dataset.phase === 'empty', 10000, onAbort);
@@ -428,6 +437,8 @@ export function createAutoShrinker(ownerDoc: Document, html: string): AutoShrink
             if (!convertBtn || convertBtn.disabled) {
                 throw new Error('Video cannot be converted with these settings.');
             }
+            const notKept = (/([^.]+) left out\./.exec(doc.getElementById('status')?.textContent ?? '')?.[1] ?? '').trim().split(/, | and /)
+                .filter(Boolean).map(what => what.charAt(0).toLowerCase() + what.slice(1));
             const pctEl = doc.getElementById('progress-pct');
             if (pctEl && onProgress) {
                 progressObserver = new win.MutationObserver(() => {
@@ -492,8 +503,11 @@ export function createAutoShrinker(ownerDoc: Document, html: string): AutoShrink
             if (!keptOriginal)
                 await verifyMediaHeader(out.blob);
             const tells = !keptOriginal && await win.MediaPlace.mayTellPlace(file, null);
+            const lost = (doc.getElementById('output-meta')?.textContent ?? '').split(' · ')
+                .filter(part => part.endsWith(' left out')).map(part => part.slice(0, -' left out'.length));
+            const whole = nothingLost(doc), leftOut = keptOriginal ? [] : [...new Set([...lost, ...notKept].map(what => /^(?:Surround sound|Subtitles|Chapters)$/.test(what) ? what.toLowerCase() : what))];
             await resetToEmpty(doc, win).catch(() => { });
-            return { file: out.blob, name: out.name, keptOriginal, tells };
+            return { file: out.blob, name: out.name, keptOriginal, tells, leftOut, whole };
         }
         finally {
             progressObserver?.disconnect();
